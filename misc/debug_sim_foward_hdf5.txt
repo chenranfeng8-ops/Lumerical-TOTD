@@ -1,0 +1,75 @@
+ERR JSON_STRING 'bytes' object has no attribute 'shape'
+data <class 'h5py._hl.group.Group'>
+data/0 <class 'h5py._hl.group.Group'>
+data/0/Ex <class 'h5py._hl.group.Group'>
+data/0/Ex/__xarray_dataarray_variable__ (69, 1, 54, 4451) float32 min= -0.00028689197 max= 0.00030973242 nans= 0
+data/0/Ex/t (4451,) float64 min= 1.0000029947566259e-11 max= 1.9998824089115025e-11 nans= 0
+data/0/Ex/x (69,) float64 min= 34.96737479230927 max= 45.001515151514866 nans= 0
+data/0/Ex/y (1,) float64 min= 15.1 max= 15.1 nans= 0
+data/0/Ex/z (54,) float64 min= -5.0480940794809435 max= 5.100000000000007 nans= 0
+data/0/Ey <class 'h5py._hl.group.Group'>
+data/0/Ey/__xarray_dataarray_variable__ (69, 1, 54, 4451) float32 min= -0.00013579888 max= 0.00014795997 nans= 0
+data/0/Ey/t (4451,) float64 min= 1.0000029947566259e-11 max= 1.9998824089115025e-11 nans= 0
+data/0/Ey/x (69,) float64 min= 34.96737479230927 max= 45.001515151514866 nans= 0
+data/0/Ey/y (1,) float64 min= 15.1 max= 15.1 nans= 0
+data/0/Ey/z (54,) float64 min= -5.0480940794809435 max= 5.100000000000007 nans= 0
+data/0/Ez <class 'h5py._hl.group.Group'>
+data/0/Ez/__xarray_dataarray_variable__ (69, 1, 54, 4451) float32 min= -0.00012766085 max= 0.00015433625 nans= 0
+data/0/Ez/t (4451,) float64 min= 1.0000029947566259e-11 max= 1.9998824089115025e-11 nans= 0
+data/0/Ez/x (69,) float64 min= 34.96737479230927 max= 45.001515151514866 nans= 0
+data/0/Ez/y (1,) float64 min= 15.1 max= 15.1 nans= 0
+data/0/Ez/z (54,) float64 min= -5.0480940794809435 max= 5.100000000000007 nans= 0
+data/0/grid_dual_correction <class 'h5py._hl.group.Group'>
+data/0/grid_dual_correction/__xarray_dataarray_variable__ (4451,) float64 min= 0.9951063793316511 max= 1.0107769178679002 nans= 0
+data/0/grid_dual_correction/t (4451,) float64 min= 1.0000029947566259e-11 max= 1.9998824089115025e-11 nans= 0
+data/0/grid_primal_correction <class 'h5py._hl.group.Group'>
+data/0/grid_primal_correction/__xarray_dataarray_variable__ (4451,) float64 min= 0.9951063793316511 max= 1.0107769178679002 nans= 0
+data/0/grid_primal_correction/t (4451,) float64 min= 1.0000029947566259e-11 max= 1.9998824089115025e-11 nans= 0
+data/1 <class 'h5py._hl.group.Group'>
+data/1/Ex <class 'h5py._hl.group.Group'>
+data/1/Ex/__xarray_dataarray_variable__ (1, 69, 54, 4451) float32 min= -0.01908441 max= 0.02094094 nans= 0
+data/1/Ex/t (4451,) float64 min= 1.0000029947566259e-11 max= 1.9998824089115025e-11 nans= 0
+data/1/Ex/x (1,) float64 min= 15.1 max= 15.1 nans= 0
+data/1/Ex/y (69,) float64 min= 34.96737479230927 max= 45.001515151514866 nans= 0
+data/1/Ex/z (54,) float64 min= -5.0480940794809435 max= 5.100000000000007 nans= 0
+data/1/Ey <class 'h5py._hl.group.Group'>
+data/1/Ey/__xarray_dataarray_variable__ (1, 69, 54, 4451) float32 min= -0.029975537 max= 0.02863234 nans= 0
+data/1/Ey/t (4451,) float64 min= 1.0000029947566259e-11 max= 1.9998824089115025e-11 nans= 0
+data/1/Ey/x (1,) float64 min= 15.1 max= 15.1 nans= 0
+data/1/Ey/y (69,) float64 min= 34.96737479230927 max= 45.001515151514866 nans= 0
+data/1/Ey/z (54,) float64 min= -5.0480940794809435 max= 5.100000000000007 nans= 0
+data/1/Ez <class 'h5py._hl.group.Group'>
+data/1/Ez/__xarray_dataarray_variable__ (1, 69, 54, 4451) float32 min= -0.02380549 max= 0.01813455 nans= 0
+data/1/Ez/t (4451,) float64 min= 1.0000029947566259e-11 max= 1.9998824089115025e-11 nans= 0
+data/1/Ez/x (1,) float64 min= 15.1 max= 15.1 nans= 0
+data/1/Ez/y (69,) float64 min= 34.96737479230927 max= 45.001515151514866 nans= 0
+data/1/Ez/z (54,) float64 min= -5.0480940794809435 max= 5.100000000000007 nans= 0
+data/1/grid_dual_correction <class 'h5py._hl.group.Group'>
+data/1/grid_dual_correction/__xarray_dataarray_variable__ (4451,) float64 min= 0.295088095864882 max= 6.515733008539213 nans= 0
+data/1/grid_dual_correction/t (4451,) float64 min= 1.0000029947566259e-11 max= 1.9998824089115025e-11 nans= 0
+data/1/grid_primal_correction <class 'h5py._hl.group.Group'>
+data/1/grid_primal_correction/__xarray_dataarray_variable__ (4451,) float64 min= 0.295088095864882 max= 6.515733008539213 nans= 0
+data/1/grid_primal_correction/t (4451,) float64 min= 1.0000029947566259e-11 max= 1.9998824089115025e-11 nans= 0
+simulation <class 'h5py._hl.group.Group'>
+simulation/structures <class 'h5py._hl.group.Group'>
+simulation/structures/3 <class 'h5py._hl.group.Group'>
+simulation/structures/3/medium <class 'h5py._hl.group.Group'>
+simulation/structures/3/medium/eps_dataset <class 'h5py._hl.group.Group'>
+simulation/structures/3/medium/eps_dataset/eps_xx <class 'h5py._hl.group.Group'>
+simulation/structures/3/medium/eps_dataset/eps_xx/__xarray_dataarray_variable__ (133, 133, 1, 1) float64 min= 1.0 max= 1.0 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_xx/f (1,) float64 min= 220000000000000.0 max= 220000000000000.0 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_xx/x (133,) float64 min= 30.1 max= 49.900000000000006 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_xx/y (133,) float64 min= 30.1 max= 49.900000000000006 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_xx/z (1,) int64 min= 0 max= 0 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_yy <class 'h5py._hl.group.Group'>
+simulation/structures/3/medium/eps_dataset/eps_yy/__xarray_dataarray_variable__ (133, 133, 1, 1) float64 min= 1.0 max= 1.0 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_yy/f (1,) float64 min= 220000000000000.0 max= 220000000000000.0 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_yy/x (133,) float64 min= 30.1 max= 49.900000000000006 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_yy/y (133,) float64 min= 30.1 max= 49.900000000000006 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_yy/z (1,) int64 min= 0 max= 0 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_zz <class 'h5py._hl.group.Group'>
+simulation/structures/3/medium/eps_dataset/eps_zz/__xarray_dataarray_variable__ (133, 133, 1, 1) float64 min= 1.0 max= 1.0 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_zz/f (1,) float64 min= 220000000000000.0 max= 220000000000000.0 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_zz/x (133,) float64 min= 30.1 max= 49.900000000000006 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_zz/y (133,) float64 min= 30.1 max= 49.900000000000006 nans= 0
+simulation/structures/3/medium/eps_dataset/eps_zz/z (1,) int64 min= 0 max= 0 nans= 0

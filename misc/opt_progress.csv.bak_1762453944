@@ -1,0 +1,2 @@
+iter,val,grad_norm,lr,grad_scale,grad_sign,updates_min,updates_max,delta_norm,mean_abs_delta,max_abs_delta,changed_frac,preclip_violations
+1,-4.064705e-04,nan,2.000e-02,1.000e+00,1,nan,nan,nan,nan,nan,0.000000,0

@@ -1,0 +1,1153 @@
+import matplotlib.pylab as plt
+import numpy as np
+import tidy3d as td
+try:
+    import gdstk
+except Exception as e:
+    gdstk = None
+    print(f"Optional dependency 'gdstk' not available: {e}. Continuing without GDS features.")
+import os
+print(os.getcwd())  # 打印当前工作目录
+import sys
+import os
+import trimesh 
+from shapely.geometry import Polygon, box
+from shapely.ops import unary_union
+import scipy as sp
+from scipy.interpolate import interp1d
+from typing import Callable, List
+# in addition to the regular tidy3d package, we also import the adjoint plugin
+# this gives us special tidy3d components that track derivative information
+import tidy3d.plugins.adjoint as tda
+from scipy.signal import hilbert as scipy_hilbert
+from tidy3d.plugins.adjoint import (
+    JaxBox,
+    JaxCustomMedium,
+    JaxDataArray,
+    JaxPermittivityDataset,
+    JaxSimulation,
+    JaxSimulationData,
+    JaxStructure
+)
+from tidy3d import material_library
+
+# we also import the web run function from the adjoint plugin, which lets us use the adjoint plugin
+# on the server side to compute gradient information efficiently
+from tidy3d.plugins.adjoint.web import run_local as run
+from tidy3d.plugins.adjoint.utils.filter import BinaryProjector, ConicFilter
+# for the rest of the process, we use the "jax" package to define our objective function
+# and take derivatives using automatic differentiation
+from tidy3d.plugins.adjoint.utils.penalty import ErosionDilationPenalty
+import jax
+import jax.numpy as jnp
+from jax import vmap
+import optax
+from skimage.transform import resize
+from scipy.fft import fft, fftfreq, fftshift
+
+wl = 1.4  # Central simulation wavelength (um).
+bw = 0.2  # Simulation bandwidth (um).
+n_wl =201  # Number of wavelength points within the bandwidth.
+# Wavelengths and frequencies.
+wl_max = wl + bw / 2
+wl_min = wl - bw / 2
+wl_range = np.linspace(wl_min, wl_max, n_wl)
+freq = 220e12
+freqs = td.C_0 / wl_range
+freqw = 0.25*(freqs[0] - freqs[-1])
+run_time = 50e-12
+fiber_tilt = 10.0  # Fiber tilt angle (degrees).
+'''
+设定初始几何结构
+'''
+si_thick = 0.5#0.22
+# si_length =si_width = 0.75 
+sio2_thick = 6
+#设计区域设置
+dr_grid_size =0.15
+pml_spacing = 0.1#（z方向PML)
+ 
+eta = 0.50  # Threshold value 
+# 最小特征尺寸
+min_feature_size = 0.1
+filter_radius = min_feature_size
+eff_inf = 1000
+beta_min = 1.0
+beta_max = 30.0
+#间距
+# ring_spacing= 0.75 # 圆环x方向圆心间距
+# ring_rect_spacing=0.155#圆环与长方体间距
+rect_length=20#长方长度0.72
+rect_width =20 # 长方宽度0.15
+# dr_size_x = 60
+# dr_size_y = 60#1
+#模拟边界带pmlbuff
+size_x =60+2 * pml_spacing#1
+size_y =60+2 * pml_spacing#1
+size_z = si_thick+ 2 * pml_spacing+sio2_thick#size_z???
+nx = int(rect_width / dr_grid_size)
+ny = int(rect_length / dr_grid_size)
+npar = int(nx * ny)
+dr_size_x = nx*dr_grid_size
+dr_size_y = ny*dr_grid_size
+dr_center_x = dr_size_x/2+30+pml_spacing
+dr_center_y=dr_size_y/2+30+pml_spacing
+# 坐标化
+x= jnp.linspace(dr_center_x-dr_size_x/2, dr_center_x+dr_size_x/2, nx)
+y = jnp.linspace(dr_center_y-dr_size_y/2, dr_center_y+dr_size_y/2, ny)
+X, Y = jnp.meshgrid(x, y, indexing='ij')
+print(f'nx,ny:{nx},{ny}')
+# 结构参数
+# ring_radius = 0.1675 # 环形半径 (μm)
+# ring_width = 0.115   # 环宽度 (μm)
+center = (nx//2, ny//2) #???
+center_z = size_z / 2 - pml_spacing - si_thick / 2
+src_pos_z =  center_z + si_thick/2 + 0.05
+#监视器位置
+mon_pos_x = size_x / 2 
+mon_pos_y=size_y/2
+# mon_pos_z=(src_pos_z)/2
+# mon_x = int(4 * si_width / dr_grid_size) * dr_grid_size
+# mon_y = int(4 * si_width / dr_grid_size) * dr_grid_size
+
+#材料
+nSi = 3.48 # Silicon refractive index.
+nSiO2 = 1.44  # Silica refractive index.
+#介电常数范围
+n_bg = 1.44  
+eps_bg = n_bg**2  
+mat_bg = td.Medium(permittivity=eps_bg)
+eps_max = nSi**2
+eps_min = 1#空气
+mat_si = td.Medium(permittivity=eps_max) # Waveguide material.
+mat_sio2 = td.Medium(permittivity=nSiO2**2) # Substrate material
+start_x=start_y=0.295
+ring_center_x = start_x 
+prev_center_x = ring_center_x
+center_y=start_y
+# # 定义圆环生成函数
+# def is_in_ring(x, y, center_x, center_y, radius, width):
+#     r = jnp.sqrt((x - center_x)**2 + (y - center_y)**2)
+#     return (r >= radius - width/2) & (r <= radius + width/2)
+#定义长方体生成函数
+def is_in_rectangle(x, y, center_x, center_y, length, width):
+    return (jnp.abs (x - center_x) <= width/2) & (jnp.abs(y - center_y) <= length/2)
+
+final_mask = jnp.zeros_like(X, dtype=bool)
+
+
+'''
+# 生成圆环掩模
+ring_mask = vmap(vmap(is_in_ring, (0,0,None,None,None,None)), (0,0,None,None,None,None))(
+            X, Y, ring_center_x, center_y, ring_radius, ring_width
+        )
+        # 生成间隔区域长方阵
+
+rect_center_x = prev_center_x + ring_radius +ring_width/2+ ring_rect_spacing
+rect_mask = vmap(vmap(is_in_rectangle, (0,0,None,None,None,None)), (0,0,None,None,None,None))(
+        X, Y, rect_center_x, center_y, rect_length, rect_width
+            )
+final_mask = ring_mask|rect_mask
+'''
+
+rect_center_x=40
+rect_center_y=40
+# print(f"Simulation size: {size_x}, {size_y}, {size_z}")
+# print(f"Source center: {rect_center_y}")
+# print(f"Source size: {4}, {4}")
+
+rect_mask = vmap(vmap(is_in_rectangle, (0,0,None,None,None,None)), (0,0,None,None,None,None))(
+         X, Y, dr_center_x,dr_center_y, rect_length, rect_width
+             )
+# #sio2衬底不变
+params2=jnp.where(rect_mask,1.0,0)
+print(f"params_init:",params2.shape)
+sio2_substrate = td.Structure(
+    geometry=td.Box.from_bounds(
+        rmin=(-eff_inf, -eff_inf, -eff_inf),
+        rmax=(eff_inf, eff_inf,0),
+    ),
+    medium=mat_sio2,
+)
+background_structure = td.Structure(
+    geometry=td.Box.from_bounds(
+        rmin=(-eff_inf, -eff_inf, -eff_inf),
+        rmax=(eff_inf, eff_inf, size_z),  # The full height of the simulation
+    ),
+    medium=mat_bg,
+)
+'''
+方块
+'''
+input_waveguide = td.Structure(
+     geometry = td.Box(center = [15+pml_spacing, rect_center_y, si_thick/2], size = [30, 0.5, si_thick]), 
+     name = 'input_waveguide', 
+     medium =mat_si 
+ )
+
+output_waveguide = td.Structure(
+     geometry = td.Box(center = [rect_center_x, 15+pml_spacing, si_thick/2], size = [0.5, 30, si_thick]), 
+     name = 'output_waveguide', 
+     medium =mat_si 
+ )
+# print(f"rect_center_x={rect_center_x}, rect_width={rect_width}, rect_center_y={rect_center_y}, rect_length={rect_length}")
+# print(f"输入波导中心: {(rect_center_x-rect_width)/2}, {rect_center_y}, 0")
+# print(f"输入波导尺寸: {rect_center_x-rect_width}, 0.5, {si_thick}")
+'''
+init_design_region = td.Structure(
+    geometry = td.Box(size = [3, 3, 0.3]), 
+    name = 'init_design_region', 
+    #medium = 
+)
+'''
+
+# #STL导入片状WGM
+#旋转
+# angle = -22.868 # degrees
+# axis = [0, 1, 0]  # Z-axis
+# #Convert the angle to radians
+# angle_rad = np.radians(angle)
+# #Create the rotation matrix using the axis-angle formula (rotation matrix)
+# rotation_matrix = trimesh.transformations.rotation_matrix(angle_rad, axis)
+# WGM_mesh.apply_transform(rotation_matrix)
+# WGM=td.TriangleMesh.from_stl(
+#     filename=r"C:\Users\24236\Desktop\WGM\片状WGM2.STL",
+#     scale=1,
+#     origin=(0,0,0),
+#     soild_intex=None
+# )
+# WGM_mesh=trimesh.load(r"C:\Users\24236\Desktop\WGM\片状WGM2.STL")
+# extents = WGM_mesh.extents  # (extent_x, extent_y, extent_z)
+# print(f"Mesh extents (X, Y, Z): {extents}")
+# desired_resolution = 100 
+# # 4. 自动计算 pitch(以XY中最大的维度为参考)
+# max_dimension = max(extents[0], extents[1])
+# pitch = max_dimension/ desired_resolution
+# print(f"Using pitch = {pitch:.6f}")
+# voxelized=WGM_mesh.voxelized(pitch=pitch)
+# matrix=voxelized.matrix
+# print("Voxel matrix shape:", matrix.shape)
+# z_idx=matrix.shape[1]//2
+# params_2d=matrix[:,z_idx,:].astype(float)
+# params_2d_resized = params_2d[:nx,:ny]
+# #resize(params_2d, (nx, ny), mode="constant", anti_aliasing=True)
+# init_par = params_2d_resized
+# params1 = np.array(init_par)
+# print(f"params_2d.shape:",params_2d.shape)
+# print(type(WGM))  # 应输出 <class 'tidy3d.components.geometry.TriangularMesh'>
+# if WGM is not None:
+#     print("STL数据已成功加载！")
+# else:
+#     print("加载失败，请检查文件路径或格式。")
+# WGM_structure=td.Structure(geometry=WGM,medium=mat_sio2)
+
+# #GDS导入片状WGM
+# file_path = r"C:\Users\24236\Desktop\WGM\WGM.gds"
+# lib_loaded = gdstk.read_gds(r"C:\Users\24236\Desktop\WGM\WGM.gds")
+# all_cells = {c.name: c for c in lib_loaded.cells}
+# for cell in lib_loaded.cells:
+#     print(cell.name)
+# design_cell= gdstk.Cell("DESIGN")
+# cells_to_merge1= ["CIRCLE$3", "ArcWaveguide","ArcWaveguide$3","ArcWaveguide$4"]
+# for name in cells_to_merge1:
+#     if name in all_cells:
+#         print(f"✅ 添加 cell: {name}")
+#         ref = gdstk.Reference(all_cells[name])
+#         design_cell.add(ref)
+# design_cell.flatten()
+# print("📋 design_cell 中的 polygon 图层如下：")
+# for p in design_cell.polygons:
+#     print("Polygon layer:", p.layer)
+# def gds_to_binary_mask(cell,layer,nx, ny, design_region_bounds): 
+#     from shapely.geometry import Polygon, box
+#     from shapely.ops import unary_union
+#     # 提取 GDS 中 layer 上的 polygon
+#     polys = [
+#         Polygon(p.points)
+#         for p in cell.polygons
+#         if p.layer == layer
+#     ]
+#     for path in cell.paths:
+#         if hasattr(path, "layer"):
+#             path_layers = path.layer if isinstance(path.layer, list) else [path.layer]
+#             if layer in path_layers:
+#                 for poly in path.to_polygons():
+#                     polys.append(Polygon(poly))
+#     if len(polys) == 0:
+#         raise ValueError(f"")
+#     # 合并所有 polygon 为一个区域
+#     union_poly = unary_union(polys)
+#     # 创建网格
+#     (x0, y0), (x1, y1) = design_region_bounds
+#     xs = np.linspace(x0, x1, nx)
+#     ys = np.linspace(y0, y1, ny)
+#     xv, yv = np.meshgrid(xs, ys, indexing='ij')
+#     mask = np.zeros((nx, ny), dtype=float)
+#     # 遍历每个网格点是否落在 polygon 中
+#     for i in range(nx):
+#         for j in range(ny):
+#             pt = (xv[i, j], yv[i, j])
+#             if  union_poly.contains(box(pt[0], pt[1], pt[0], pt[1])):
+#                 mask[i, j] = 1.0
+#     return mask
+
+# params1=gds_to_binary_mask(
+#     cell=design_cell,
+#     layer=1,
+#     nx=nx,
+#     ny=ny,
+#     design_region_bounds=((-540,-540),(540,540))
+# )
+# print("非零掩模像素数:", np.count_nonzero(params1))
+# print("掩模最大值:", params1.max(), "最小值:", params1.min())
+# x = np.linspace(540, 540, nx)
+# y = np.linspace(540, 540, ny)
+# plt.figure()
+# plt.imshow(params1.T, origin='lower', 
+#           extent=[x.min(), x.max(), y.min(), y.max()])
+# plt.scatter(250, 250, c='red', marker='x')
+# plt.title('Mask Verification')
+# plt.xlabel('x (μm)')
+# plt.ylabel('y (μm)')
+#basic_cell=gdstk.Cell("BASIC")
+# cells_to_merge2= []
+# for name in cells_to_merge2:
+#     if name in all_cells:
+#         ref = gdstk.Reference(all_cells[name])
+#         basic_cell.add(ref)
+# unmoved_guide = td.PolySlab.from_gds(
+#     basic_cell,
+#     gds_layer=1,
+#     axis=2,
+#     slab_bounds=(0, si_thick),
+# )
+#介电常数化
+conic_filter = ConicFilter(radius=min_feature_size, design_region_dl=dr_grid_size)
+def tanh_projection(x, beta, eta=0.5):
+    tanhbn = jnp.tanh(beta * eta)
+    num = tanhbn + jnp.tanh(beta * (x - eta))
+    den = tanhbn + jnp.tanh(beta * (1 - eta))
+    return num / den
+def filter_project(x, beta, eta=0.5):
+    x = conic_filter.evaluate(x)
+    return tanh_projection(x, beta=beta, eta=eta)
+def interface_buffer(params, enable=True, n_border=None, inlet_protect_half_width_um=0.5):
+    """Optional interface buffering. Currently a safe pass-through to avoid invalid slicing.
+
+    enable: if False, returns params unchanged.
+    """
+    par = jnp.asarray(params)
+    if not enable:
+        return par
+    # TODO: implement a robust buffer if needed. For now, avoid incorrect indexing that can no-op.
+    return par
+def pre_process(params, beta):
+    """Get the permittivity values (1, eps_wg) array as a function of the parameters (0,1)"""
+    params1 = interface_buffer(params)
+    params2 = filter_project(params1, beta=beta)
+    params3 = filter_project(params2, beta=beta)
+    print(f'params3:{params3.shape}')
+    return params3
+def get_eps(params, beta: float = 1.00,binarize=1) -> jnp.ndarray:#将参数线性映射到[eps_min, eps_max]区间
+    """Returns the permittivities after filter and projection transformations"""
+    params1 = pre_process(params, beta=beta)#参数beta控制投影函数的陡度（beta越大二值化越明显）
+    eps = eps_min + (eps_max - eps_min) * params1
+    print(eps.shape)
+    eps = jnp.maximum(eps, eps_min)
+    print(eps.shape)
+    eps = jnp.minimum(eps, eps_max)
+    print(eps.shape)
+    return eps.reshape((nx, ny))
+
+
+#高斯脉冲源设置
+#z方向垂直入射电场偏振方向为x
+#原高斯源
+# gauss_source = td.GaussianBeam(
+#     center=(size_x/2, size_y/2, src_pos_z),#x方向中心位置?
+#     size=(size_x , size_y, 0),
+#     source_time=td.GaussianPulse(freq0=freq, fwidth=freqw),#(mix=1.3,max=1.45,f0=1.35,fwidth=10e12*2.5/np.pi,offest=50*10e-15*2*np.pi*10e12*2.5/np.pi),
+#     pol_angle=np.pi/2,
+#     angle_theta=0,
+#     direction="-",
+#     num_freqs=20
+# )
+#WGM测试源
+# freq=td.C_0 / 1.55
+# tau = 5e-12  
+# freqw = 1/(2 * np.pi * tau)  
+# pulse = td.GaussianPulse(
+#     freq0=freq,
+#     fwidth= freqw       
+# )
+# #待修改
+# source1 = td.ModeSource(
+#     center=(pml_spacing,0.25, 0),
+#     size=(0,0.5,0.5),
+#     source_time=pulse,
+#     mode_spec=td.ModeSpec(num_modes=1),
+#     mode_index=0,
+#     direction="+",
+# )
+c = td.constants.C_0
+# 光源参数
+wavelength = 1.55e-6             # 波长 1550 nm
+freq0 = c / wavelength           # 中心频率
+fwidth = freq0 * 0.01   
+t_max = 50e-12   #50ps=50000fs 
+t = np.linspace(0, t_max, 2**14)         # fwidth 控制源的“升起”时间，而 CW 模式频谱很窄
+# 定义 CW 光源
+cw_source = td.ContinuousWave(
+    freq0=freq0,
+    fwidth=fwidth,
+    amplitude=0.1,
+    phase=0.0
+)
+source1= td.ModeSource(
+   center=(pml_spacing,40, 0),
+   size=(0,0.5,0.5),
+   direction="+",
+   mode_spec=td.ModeSpec(num_modes=1),
+   mode_index=0,
+   source_time=cw_source,
+   name="cw_mode_source"
+)
+
+#生成E_object
+
+def generate_E_object(total_time=30e-12, n_points=10000, peak_time=15e-12, fwhm=8e-12, baseline=0.05):
+    """
+    生成实值、正的时域包络（高斯形），参数：
+      - total_time: 总时长（s）
+      - n_points: 采样点数
+      - peak_time: 包络峰值时间（s）
+      - fwhm: 时域 Full-Width-Half-Max（s）
+      - baseline: 基线偏置（0..1），使包络不为零
+    返回 (t, envelope)。
+    """
+    t = np.linspace(0.0, total_time, n_points)
+    dt_obj=t[1]-t[0]
+    sigma = fwhm / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+    env = np.exp(-0.5 * ((t - peak_time) / sigma)**2)
+    env /= np.max(env) + 1e-16
+    envelope = baseline + (1.0 - baseline) * env
+    return dt_obj,t, envelope
+
+# 示例：中心 15 ps，FWHM 8 ps（按需增大为 12ps/20ps）
+ptime = 15e-12
+fwhm_time = 1e-12
+dt, t_obj, time_signal_norm = generate_E_object(total_time=30e-12, n_points=10000, peak_time=ptime, fwhm=fwhm_time, baseline=0.05)
+
+# 截取 10~20 ps 范围的信号
+time_mask = (t_obj >= 10e-12) & (t_obj <= 20e-12)
+t_obj = t_obj[time_mask]
+time_signal_norm = time_signal_norm[time_mask]
+
+## 监视器设置见下方“方块监测器”统一定义，避免重复与混淆
+#方块测试源
+# pulse = td.GaussianPulse(
+#     freq0=td.C_0 / 1.55,
+#     fwidth=td.C_0 / 15.0        # ≈ 20 fs 脉宽
+# )
+# source_x_pos = pml_spacing 
+# source_y_pos = rect_center_y
+# source2 = td.ModeSource(
+#     center=(source_x_pos,source_y_pos, 0),
+#     size=(0,10,10),
+#     source_time=pulse,
+#     mode_spec=td.ModeSpec(num_modes=1),
+#     mode_index=0,
+#     direction="+",
+# )
+
+## 获取高斯源的频谱
+# pulse = gauss_source.source_time  # 获取高斯脉冲对象  # 获取频率
+# spectrum = pulse.spectrum  # 获取频谱（幅值）
+# 绘制频谱图
+# 边界设置
+bspec_pml=td.BoundarySpec.pml(x=True,y=True,z=True)
+#监视器设置（修改monitor!!!!）
+mode_spec = td.ModeSpec(num_modes=1, target_neff=nSi)
+# T_monitor = td.FieldTimeMonitor(
+#     center=[mon_pos_x, mon_pos_y, -mon_pos_z],
+#     size=[mon_x, mon_y,0],
+#     name="T",
+#     start=0,
+#     stop=400e-15,
+#     interval=2,
+#     colocate=True,
+#     fields=['Ex', 'Ey', 'Ez']
+#)
+# #WGM监视器
+# monitor1 = td.FieldTimeMonitor(
+#     center=(0.25,pml_spacing, 0.0),
+#     size=(0, 0.5, 0.5),
+#     fields=["Ex", "Ey", "Ez"],
+#     interval=2,      # 每 2dt 存一次
+#     name="test2",
+#     start=0,
+#     stop=100e-15
+# )
+#方块监测器
+monitor2 = td.FieldTimeMonitor(
+    center=(rect_center_x, 15 + pml_spacing, 0.0),
+    size=(10, 0, 10),
+    fields=["Ex", "Ey", "Ez"],
+    interval=20,      # 每 20dt 存一次
+    name="test2",
+    start=10e-12,
+    stop=20e-12
+)
+monitor2_adjoint=td.FieldTimeMonitor(
+    center=(pml_spacing+15,rect_center_y, 0.0),
+    size=(0,10, 10),
+    fields=["Ex", "Ey", "Ez"],
+    interval=20,      # 每 20dt 存一次
+    name="test2_adjoint",
+    start=10e-12,
+    stop= 20e-12
+)
+print(f"monitor2_adjoint: {monitor2_adjoint}")
+print(f"monitor2_adjoint type: {type(monitor2_adjoint)}")
+
+##原监视器
+# mode_spec = td.ModeSpec(num_modes=1, target_neff=nSi)
+# R_monitor = td.FieldTimeMonitor(
+#     center=[mon_pos_x, mon_pos_y, mon_pos_z+src_pos_z],
+#     size=[mon_x, mon_y,0],
+#     name="R",
+#     start=0,
+#     stop=400e-15,
+#     interval=2,
+#     colocate=True,
+#     fields=['Ex', 'Ey', 'Ez']
+# )
+# S_monitor=td.FieldTimeMonitor(
+#     center=[mon_pos_x, mon_pos_y, src_pos_z-mon_pos_z],
+#     size=[mon_x, mon_y,0],
+#     name="S",
+#     start=0,
+#     stop=400e-15,
+#     interval=2,
+#     colocate=True,
+#     fields=['Ex', 'Ey', 'Ez']
+# )
+# s_monitor = td.FluxMonitor(
+#     center=[mon_pos_x, mon_pos_y, src_pos_z-mon_pos_z],
+#     size=[mon_x, mon_y,0],
+#     name="s",
+#     freqs=freqs
+# )
+# t_monitor = td.FluxMonitor(
+#     center=[mon_pos_x, mon_pos_y, -mon_pos_z],
+#     size=[mon_x, mon_y,0],
+#     name="t",
+#     freqs=freqs
+# )
+
+# r_monitor = td.FluxMonitor(
+#     center=[mon_pos_x, mon_pos_y, mon_pos_z+src_pos_z],
+#     size=[mon_x, mon_y,0],
+#     name="r",
+#     freqs=freqs
+# )
+#透射率频谱监视器
+'''
+trans_monitor = td.DiffractionMonitor(
+  center=[mon_pos_x, mon_pos_y, -mon_pos_z],
+    size=[td.inf, td.inf,0],
+    name="trans",
+    freqs=freqs,
+    normal_dir="-"
+)
+'''
+#由介电常数更新为新的几何结构
+def update_design(eps, unfold: bool = True) -> List[JaxStructure]:
+    dr_s_y = dr_size_y
+    dr_c_y = dr_center_y
+    dr_c_x=dr_center_x
+    # 防护：确保 eps 中无 NaN/Inf
+    eps_clean = jnp.nan_to_num(jnp.array(eps), nan=eps_min, posinf=eps_max, neginf=eps_min)
+    eps_val = eps_clean.reshape((nx, ny, 1, 1))
+    '''
+    # 定义偏移量
+    offsets = [(0, 0), (si_width, 0), (0, si_length), (si_width, si_length)]
+    for offset_x, offset_y in offsets:
+            # 计算新的中心位置
+            new_dr_c_x = dr_c_x + offset_x
+            new_dr_c_y = dr_c_y + offset_y
+            '''
+    all_structure=[]
+    coords_x = [(dr_c_x - dr_size_x / 2) + ix * dr_grid_size for ix in range(nx)]
+    coords_y = [(dr_c_y-dr_size_y/2) + iy * dr_grid_size for iy in range(ny)]
+    coords = dict(x=coords_x, y=coords_y, z=[0], f=[freq])
+    # 生成 eps_components    
+    eps_components = {
+                f"eps_{dim}{dim}": JaxDataArray(values=eps_val, coords=coords) for dim in "xyz"
+            }
+    eps_dataset = JaxPermittivityDataset(**eps_components)
+    eps_medium = JaxCustomMedium(eps_dataset=eps_dataset)
+    box = JaxBox(center=(dr_center_x, dr_center_y, si_thick/2), size=(rect_length, rect_width, si_thick))#厚度为si_thick不变，中心对齐
+    design_structure = JaxStructure(geometry=box, medium=eps_medium)
+    all_structure.append(design_structure)
+    return all_structure
+def foward_sim(
+    design_param, beta: float = 0.1, unfold: bool = False, binarize: bool = False
+)  -> JaxSimulation:
+    # Builds the design region from the design parameters.
+    eps = get_eps(design_param, beta, binarize)
+    design_structure = update_design(eps, unfold=unfold)
+    # Creates a uniform mesh for the design region.
+    adjoint_dr_mesh = td.MeshOverrideStructure(
+        geometry=td.Box(center=(dr_center_x, dr_center_y, si_thick/2), size=(dr_size_x, dr_size_y, si_thick)),
+        dl=[dr_grid_size, dr_grid_size, dr_grid_size],
+        enforce=True,
+    )
+    #定义仿真区（采用自动非均匀网格）pip list
+    return JaxSimulation(
+        size=[size_x, size_y, size_z],
+        center=[size_x/2,size_y/2, 0],
+        grid_spec=td.GridSpec.auto(
+            wavelength=wl_max,
+            min_steps_per_wvl=6,
+            override_structures=[adjoint_dr_mesh],
+           # override_structures=[adjoint_dr_mesh],
+        ),
+        structures=[sio2_substrate,input_waveguide,output_waveguide],
+        input_structures=design_structure,
+        sources=[source1],
+        monitors=[monitor2,monitor2_adjoint],
+        output_monitors=[],
+        boundary_spec = bspec_pml,
+        run_time=run_time,
+        subpixel=True,
+    )
+print(f'params2:{params2.shape}')
+init_design=foward_sim(params2)
+fig, (ax1,ax2,ax3) = plt.subplots(1, 3, tight_layout=True, figsize=(10, 10))
+init_design.plot_eps(z=0, ax=ax1)
+init_design.plot_eps(y=0, ax=ax2)
+init_design.plot_eps(x=0, ax=ax3)
+os.makedirs("misc", exist_ok=True)
+plt.savefig("misc/initial_design.png", dpi=200)
+plt.close()
+
+'''
+#检查源设置
+position = 0.0
+axis = 2
+f, (ax1, ax2) = plt.subplots(1, 2, tight_layout=True, figsize=(10, 4))
+ax1 = source1.geometry.plot(z=0, facecolor="red", edgecolor="black", ax=ax1)
+ax2 = source1.source_time.plot(times=t, ax=ax2)
+plt.show()
+
+#检查掩模形状
+plt.figure()
+plt.imshow(final_mask.T, origin='lower', 
+          extent=[x.min(), x.max(), y.min(), y.max()])
+plt.scatter(ring_center_x, center_y, c='red', marker='x')
+plt.title('Mask Verification')
+plt.xlabel('x (μm)')
+plt.ylabel('y (μm)')
+
+
+'''
+
+'''
+
+times = np.linspace(0, 200e-15, 1001)
+f, (ax1, ax2) = plt.subplots(1, 2, tight_layout=True, figsize=(10, 4))
+ax2 = source2.source_time.plot(times=times, ax=ax2)
+plt.show()
+
+#检查电场
+f, axis = plt.subplots(1, 3, tight_layout=True, figsize=(10, 3))
+for ax, axis in zip(axis, "xyz"):
+    ax = init_design.plot(**{axis: 0}, ax=ax)
+    ax.set_title(f"axis={axis}, position=0.0")
+
+#ax3= T_monitor.geometry.plot(z=0, facecolor="blueviolet", edgecolor="black")
+'''
+
+
+##问题：1、目标函数过大？2、梯度过小?3、插值影响精细度？
+obj_data=time_signal_norm
+#定义FoM
+def intensity(values: np.array):
+    """对空间维聚合，保留最后一维(时间)。使用空间均值避免尺度随像素数放大。"""
+    arr = jnp.asarray(values)
+    # 除最后一维(时间)外的所有维度视为空间维
+    axes = tuple(range(arr.ndim - 1))
+    mag = jnp.abs(arr)
+    summed = jnp.sum(mag, axis=axes) if axes else mag
+    n_pix = int(np.prod([arr.shape[a] for a in axes])) if axes else 1
+    return summed / max(n_pix, 1)
+def hilbert(x):
+    """沿最后一维(时间轴)做希尔伯特包络，返回幅值。"""
+    arr = np.asarray(x)
+    analytic_signal = scipy_hilbert(arr, axis=-1)
+    amplitude_envelope = np.abs(analytic_signal)
+    return amplitude_envelope
+
+#计算FOM值
+def fom(sim_data: JaxSimulationData) -> float:
+  field_data=sim_data["test2"]
+  E_fwd=field_data.Ey.sel(x=rect_center_x, method='nearest')
+  print(E_fwd)#Data.array
+  E_fwd=hilbert(E_fwd.values)#E(t)与E_obj(t)都需先希尔伯特变化
+ # 对空间维做均值(非求和)，得到单通道时间序列；再做 max 归一化，便于与目标包络对齐
+  origin_data=intensity(E_fwd)
+  origin_data = origin_data 
+ # 调试输出：长度与范围
+  print(f"origin_data len={len(origin_data)}, min={np.min(origin_data):.3g}, max={np.max(origin_data):.3g}")
+  origin_data_len=len(origin_data)
+  obj_data_len=len(obj_data)
+  x_old = np.linspace(0, 1, obj_data_len) 
+  x_new = np.linspace(0, 1, origin_data_len)
+  interpolation_function = interp1d(x_old, obj_data, kind='linear')
+# 对 obj_data 进行插值，得到新的长f'度为 E_fwd_env_len 的数据
+  obj_data_resampled = interpolation_function(x_new)
+  print(f'插值前{origin_data}')
+  print(f'插值后{obj_data_resampled}')
+  FOM= jnp.sum(( obj_data_resampled -origin_data)**2)
+  print(f'FOM{FOM}')
+  return FOM
+ # return quad((E_fwd)**2-(E_obj)**2)**2,t_start,t_end)[object_data=E_obj.amp**2]
+def penalty(params, beta) -> float:
+    """Penalty function based on amount of change in parameters after erosion and dilation."""
+    params_processed = pre_process(params, beta=beta)
+    ed_penalty = ErosionDilationPenalty(length_scale=filter_radius, pixel_size=dr_grid_size)
+    return ed_penalty.evaluate(params_processed)
+#获得FOM值
+def obj(sim_data,design_param, beta: float = 1.0, verbose: bool = False) -> float:
+    fom_val = fom(sim_data)
+    feature_size_penalty = penalty(design_param, beta=beta)
+    J = fom_val - feature_size_penalty
+    print(f'penalty计算不正确：{feature_size_penalty}')
+    print(f'目标函数过大{J}')
+    return J
+#计算伴随源
+def amp_adj(sim_data: JaxSimulationData) -> float:
+    field_data=sim_data["test2"]
+    E_fwd=field_data.Ey.sel(x=rect_center_x, method='nearest')
+    E_fwd=hilbert(E_fwd.values)
+    E_fwd_env = intensity(E_fwd)
+    print(f'计算伴随源')
+    print(f'E_fwd:{E_fwd}')
+    print(f'E_fwd_env:{E_fwd_env}')
+    E_fwd_env_len = len(E_fwd_env)
+    obj_data_len = len(obj_data)
+    x_old = np.linspace(0, 1, obj_data_len) 
+    x_new = np.linspace(0, 1, E_fwd_env_len) 
+    # 使用线性插值方法
+    interpolation_function = interp1d(x_old, obj_data, kind='linear')
+    # 对 obj_data 进行插值，得到新的长度为 E_fwd_env_len 的数据
+    obj_data_resampled = interpolation_function(x_new)#插值后numpy.ndarray可直接反转
+    residual = abs(E_fwd_env - obj_data_resampled)
+    adj_source = 2 * residual
+    adj_source = adj_source / (np.max(np.abs(adj_source)) + 1e-8) #归一化防止射入过小
+    return adj_source[::-1]
+
+   # return (2*(E_fwd)**2-(E_obj))**2）*np.conj(E_fwd)
+r =monitor2.center
+# 源点位置
+r_prime = source1.center
+
+def make_adjoint_sim(sim: JaxSimulationData, sim_data_adj):
+    # 创建伴随源
+#     cw_source_adjoint = td.ContinuousWave(
+#     freq0=freq,           # 主频
+#     fwidth=freqw,         # 频宽
+#     amplitude=amp_adj(sim_data_adj),  # 动态幅度
+#     phase=0.0             # 相位
+# ) 
+    adj_source=amp_adj(sim_data_adj)
+    print(f'伴随源太小adj_source:{adj_source/np.max(np.abs(adj_source))}')#归一化？
+    # 将空间坐标居中到监视器中心 r，避免场分布在 (0,0) 附近错位
+    xs = np.linspace(r[0]-0.25, r[0]+0.25, adj_source.shape[0])
+    zs = np.linspace(r[2]-0.25, r[2]+0.25, adj_source.shape[0])
+    x_grid,z_grid = np.meshgrid(xs, zs)
+    adj_source= adj_source[:, None] * np.ones_like(x_grid)
+    adj_source[:, None, :, None]
+    Ex = np.zeros_like(adj_source[:, None, :, None])
+    Ez = np.zeros_like(adj_source[:, None, :, None])
+    dataset_E = td.FieldDataset(
+        Ex=td.ScalarFieldDataArray(
+            np.zeros_like(adj_source[:, None, :, None]),
+            coords={
+                "x": xs,
+                "y": [r[1]],
+                "z": zs,
+                "f": [freq0],
+            },
+        ),
+        Ey=td.ScalarFieldDataArray(
+            adj_source[:, None, :, None],
+            coords={
+                "x": xs,
+                "y": [r[1]],
+                "z": zs,
+                "f": [freq0],
+            },
+        ),
+        Ez=td.ScalarFieldDataArray(
+            np.zeros_like(adj_source[:, None, :, None]),
+            coords={
+                "x": xs,
+                "y": [r[1]],
+                "z": zs,
+                "f": [freq0],
+            },
+        ),
+    )
+
+    print(f'转换生成E太小dataset_E:{dataset_E}')
+    pulse = td.ContinuousWave(freq0=freq0, fwidth=fwidth)
+    src_adj=td.CustomFieldSource(
+        source_time=pulse,
+        center=r,
+        size=(0.5,0,0.5),
+        field_dataset=dataset_E,
+    )
+
+    # src_adj = td.ModeSource(
+    #     center=r,
+    #     size=(0.5, 0, 0.5),  # 可以根据需要修改大小
+    #     direction="+",
+    #     mode_spec=td.ModeSpec(num_modes=1),
+    #     mode_index=0,
+    #     source_time=cw_source_adjoint,
+    #     name="source_adjoint"
+    # )
+    return sim.updated_copy(sources=[src_adj])
+
+def compute_gradient(sim_data, sim_adj_data):
+    E_fwd = intensity(hilbert(sim_data["test2"].Ey.sel(x=rect_center_x, method='nearest').values))
+    E_adj = intensity(hilbert(sim_adj_data["test2_adjoint"].Ex.sel(y=rect_center_y,method='nearest').values))[::-1]  # 时间反转
+    E_fwd_max = np.max(np.abs(E_fwd))
+    print(f'E_fwd_max:{ E_fwd_max}')
+    print(f'计算梯度：')
+    print(f'type of E_fwd:{type(E_fwd)}')
+    #E_fwdd的类型是否能反转
+    print(f'E_fwd:{E_fwd}')
+    print(f'E_adj:{E_adj}')
+    t_vals = sim_data["test2"].t.values
+    dt_sim = float(np.mean(np.diff(t_vals))) if len(t_vals) > 1 else 1.0
+    dJ_deps = -2 * (E_fwd * E_adj) * dt_sim
+    dJ_deps_max = np.max(np.abs(dJ_deps)) + 1e-12
+    dJ_deps = dJ_deps / dJ_deps_max  # 归一化
+    print(f'type of dJ_deps: {type(dJ_deps)}')
+    print(f'J_deps_max:{dJ_deps }')
+    return dJ_deps
+
+
+# 初始化参数
+step_size = 0.003125
+num_steps = 10#10
+# 初始化优化器
+params_init=params2
+curr_lr = float(step_size)
+optimizer = optax.adam(learning_rate=curr_lr)#b1b2优化方法超参数，direction（maxime\minimize）
+params_i = params_init.copy()
+opt_state = optimizer.init(params_i)
+sim_init=foward_sim(params_init)
+if os.getenv('FAST_RUN', '0') == '1':
+    print("FAST_RUN enabled: reducing num_steps and run_time for a quick smoke test.")
+    num_steps = 1
+    # run_time 在仿真构建时引用，适度减小总时间窗
+    run_time = min(run_time, 10e-12)
+import pickle
+import os
+directory = 'misc'
+if not os.path.exists(directory):
+    os.makedirs(directory)
+# where to store history
+history_fname = "D:/grating_coupler_history.pkl"  
+def save_history(history_dict: dict) -> None:
+    
+    with open(history_fname, "wb") as file:
+        pickle.dump(history_dict, file)
+def load_history() -> dict:
+    
+    with open(history_fname, "rb") as file:
+        history_dict = pickle.load(file)
+    return history_dict
+try:
+    history_dict = load_history()
+    opt_state = history_dict["opt_states"][-1]
+    params = history_dict["params"][-1]
+    # 同步恢复参数到当前优化变量，避免 opt_state 与 params_i 不一致
+    params_i = jnp.asarray(params)
+    field_data=history_dict["field_vals"][-1]
+    grad=history_dict["gradients"][-1]
+    num_iters_completed = len(history_dict["params"])
+    print("Loaded optimization checkpoint from file.")
+    print(f"Found {num_iters_completed} iterations previously completed out of {num_steps} total.")
+    if num_iters_completed < num_steps:
+        print("Will resume optimization.")
+    else:
+        print("Optimization completed, will return results.")
+except FileNotFoundError:
+    params = np.array(params2)
+    opt_state = optimizer.init(params)
+    history_dict = dict(
+        values=[],
+        params=[],
+        gradients=[],
+        opt_states=[opt_state],
+        field_vals=[],
+        data=[],
+        param_delta_norms=[],
+        param_changed_frac=[],
+        
+    )
+
+
+def diagnose_issue(grad, obj_val, params, step):
+    """
+    自动检查优化问题的原因。
+    
+    参数：
+    - grad: 当前梯度。
+    - obj_val: 当前目标函数值。
+    - params: 当前参数。
+    - step: 当前优化步数。
+    """
+    print("\nDiagnosing optimization issue...")
+    if jnp.linalg.norm(grad) < 1e-3:
+        print("Issue: Gradient norm is very small. Parameters may have converged.")
+    elif jnp.any(jnp.isnan(grad)) or jnp.any(jnp.isinf(grad)):
+        print("Issue: Gradient contains NaN or Inf values. Check gradient computation.")
+    elif step == 0:
+        print("Issue: No optimization steps completed. Check initial conditions.")
+    else:
+        print("Issue: Learning rate may be too small or optimization is stuck.")
+    print(f"Objective value: {obj_val:.6e}")
+    print(f"Gradient norm: {jnp.linalg.norm(grad):.6e}")
+
+#存储列表
+param_vals = []
+obj_fn_vals = []
+grad_norm_vals = []
+field_vals=[]
+params_prev = None  
+#优化过程
+# Watchdog 阈值与状态
+grad_norm_min = 1e-6
+param_change_min = 1e-2
+rel_improve_min = 1e-4
+patience = 3
+no_improve_count = 0
+max_lr = 2e-1
+min_lr = 1e-4
+lr_scale_down = 0.5
+max_auto_tune = 2
+auto_tune_count = 0
+grad_scale = 10#乘10倍防止过小
+best_val = np.inf
+prev_val = None
+enable_grad_flip = True
+max_grad_flip = 1
+grad_sign = 1.0  # 默认为 +1（最小化时传入正梯度）；watchdog 可翻转为 -1
+grad_flip_count = 0
+
+# 在优化过程中添加参数监控功能
+for i in range(num_steps):
+    print(f'step = {i + 1}')
+    # Sanitize params before building simulation: replace NaN/Inf and clip to [0,1]
+    if jnp.any(jnp.isnan(params_i)) or jnp.any(jnp.isinf(params_i)):
+        print('Warning: params contain NaN/Inf before forward sim; replacing NaNs with 0 and clipping to [0,1].')
+        params_i = jnp.nan_to_num(params_i, nan=0.0, posinf=1.0, neginf=0.0)
+        params_i = jnp.clip(params_i, 0.0, 1.0)
+    # 正向模拟
+    verbose = True
+    sim_i = foward_sim(params_i)
+    print("Launching forward simulation...")
+    sim_data_i = run(sim_i, task_name="sim_foward", verbose=verbose, path='data/sim_foward.hdf5')
+    # 伴随模拟
+    E_fwd_i = intensity(hilbert(sim_data_i["test2"].Ey.sel(x=rect_center_x, method='nearest').values))
+    adjoint_sim_i = make_adjoint_sim(sim_i, sim_data_i)
+    print("Launching adjoint simulation...")
+    adjoint_sim_data_i = run(adjoint_sim_i, task_name="sim_adjoint", verbose=verbose, path='data/lens_adjoint.hdf5')
+    # 计算目标值
+    val_i = obj(sim_data_i, params_i)
+    # 计算梯度(时间域一维)并映射到空间(nx, ny)
+    grad_i = compute_gradient(sim_data_i, adjoint_sim_data_i)  # shape ~ (Nt,)
+    grad_1d = jnp.asarray(grad_i).reshape(-1)
+    # 插值到 nx（x 方向），再在 y 方向复制，得到与参数同形状
+    x_old = np.linspace(0.0, 1.0, grad_1d.shape[0])
+    x_new = np.linspace(0.0, 1.0, params_i.shape[0])  # nx
+    grad_interp = jnp.asarray(
+        interp1d(x_old, np.asarray(grad_1d), kind='linear', bounds_error=False, fill_value='extrapolate')(x_new)
+    )
+    grad_spatial = jnp.tile(grad_interp.reshape(-1, 1), (1, params_i.shape[1])).astype(jnp.float32)
+    # 先应用符号，再应用缩放；若过小则自动增益
+    grad_spatial = grad_sign * grad_spatial
+    grad_spatial = grad_spatial * grad_scale
+    grad_norm_i = jnp.linalg.norm(grad_spatial)
+    if float(grad_norm_i) < grad_norm_min:
+        grad_scale *= 5.0
+        grad_spatial = grad_spatial * 5.0
+        print(f"Gradient too small; scaled by 5x. grad_scale={grad_scale:.2f}")
+    # 若梯度包含 NaN/Inf，则用 0 填充并重置优化器状态，避免把 NaN 写入参数
+    if jnp.any(jnp.isnan(grad_spatial)) or jnp.any(jnp.isinf(grad_spatial)):
+        print('Warning: grad contains NaN/Inf. Replacing NaN/Inf with zeros and reinitializing optimizer state.')
+        grad_spatial = jnp.nan_to_num(grad_spatial, nan=0.0, posinf=0.0, neginf=0.0)
+        optimizer = optax.adam(learning_rate=curr_lr)
+        opt_state = optimizer.init(params_i)
+
+    # 更新参数并裁剪到 [0,1]
+    # 记录更新前的参数，用于检查更新幅度
+    params_before = params_i.copy()
+    # 最小化：传入正梯度，优化器内部沿 -grad 方向更新
+    updates, opt_state = optimizer.update(grad_spatial, opt_state, params_i)
+    print(f'before optax:{params_i}')
+    params_i = optax.apply_updates(params_i, updates)
+
+    # 计算参数更新统计信息
+    delta = params_i - params_before
+    diff_norm = float(jnp.linalg.norm(delta))
+    mean_abs_delta = float(jnp.mean(jnp.abs(delta)))
+    max_abs_delta = float(jnp.max(jnp.abs(delta)))
+    changed_frac = float(jnp.mean((jnp.abs(delta) > 1e-6)))
+
+    # 裁剪到[0,1]并统计超界数量
+    num_lt0 = int(jnp.sum(params_i < 0.0))
+    num_gt1 = int(jnp.sum(params_i > 1.0))
+    num_clip_viols = num_lt0 + num_gt1
+    print(f'before clip params_i: min={float(jnp.min(params_i)):.3e}, max={float(jnp.max(params_i)):.3e}, viol={num_clip_viols}')
+    params_i_cliped = jnp.clip(params_i, 0.0, 1.0)
+    params_i = params_i_cliped
+    print(f'after  clip params_i: min={float(jnp.min(params_i)):.3e}, max={float(jnp.max(params_i)):.3e}')
+
+    # 将更新幅度打印出来，便于确认每一步是否真正更新
+    print(f"\tparam update: ||Δ||={diff_norm:.3e}, mean|Δ|={mean_abs_delta:.3e}, max|Δ|={max_abs_delta:.3e}, changed_frac(>|1e-6|)={changed_frac:.2%}")
+
+    # 写入 CSV 日志
+    try:
+        os.makedirs("misc", exist_ok=True)
+        log_path = os.path.join("misc", "opt_progress.csv")
+        if (i == 0) and (not os.path.exists(log_path)):
+            with open(log_path, 'w', encoding='utf-8') as f:
+                f.write("iter,val,grad_norm,lr,grad_scale,grad_sign,delta_norm,mean_abs_delta,max_abs_delta,changed_frac,preclip_violations\n")
+        with open(log_path, 'a', encoding='utf-8') as f:
+            f.write(f"{i+1},{float(val_i):.6e},{float(grad_norm_i):.6e},{curr_lr:.3e},{grad_scale:.3e},{grad_sign:.0f},{diff_norm:.6e},{mean_abs_delta:.6e},{max_abs_delta:.6e},{changed_frac:.6f},{num_clip_viols}\n")
+    except Exception as e:
+        print(f"CSV logging failed: {e}")
+   
+
+
+    # 打印状态（含参数统计）
+    print(f'step={i}')
+    print(f'\tval = {val_i:.3e}')
+    print(f'\tnorm(grad) = {grad_norm_i:.3e}')
+    print(f"\tparams mean={jnp.mean(params_i):.3e}, std={jnp.std(params_i):.3e}, lr={curr_lr:.2e}, grad_scale={grad_scale:.2e}, grad_sign={grad_sign:+.0f}")
+
+    # 存储历史
+    field_vals.append(sim_data_i)
+    param_vals.append(params_i.copy())
+    grad_norm_vals.append(grad_norm_i)
+    obj_fn_vals.append(val_i)
+    history_dict["values"].append(val_i)
+    history_dict["params"].append(params_i)
+    history_dict["gradients"].append(grad_norm_i)
+    history_dict["opt_states"].append(opt_state)
+    history_dict["field_vals"].append(E_fwd_i)
+    # 记录参数更新统计
+    history_dict.setdefault("param_delta_norms", []).append(diff_norm)
+    history_dict.setdefault("param_changed_frac", []).append(changed_frac)
+    # 检查参数变化与目标改进
+    if params_prev is not None:
+        param_diff = float(jnp.linalg.norm(params_i - params_prev))
+        print(f"Parameter change: {param_diff:.2e}")
+        if prev_val is not None:
+            rel_improve = (prev_val - float(val_i)) / (abs(prev_val) + 1e-12)
+            improved = rel_improve > rel_improve_min
+            no_improve_count = 0 if improved else no_improve_count + 1
+            print(f"Relative improvement: {rel_improve:.2e} (>{rel_improve_min:.1e}? {improved}) | no_improve_count={no_improve_count}")
+
+            # Watchdog: 自动调参尝试（优先尝试翻转梯度一次）
+            if (param_diff < param_change_min and float(grad_norm_i) < grad_norm_min) or no_improve_count >= patience:
+                print("Watchdog triggered: attempting auto-tune.")
+                diagnose_issue(grad_spatial, val_i, params_i, i)
+                auto_tune_count += 1
+                flipped = False
+                if enable_grad_flip and (not improved) and grad_flip_count < max_grad_flip:
+                    grad_sign *= -1.0
+                    grad_flip_count += 1
+                    flipped = True
+                    print(f"Auto-tune #{auto_tune_count}: flipped gradient sign once (grad_sign={grad_sign:+.0f}).")
+                elif param_diff < param_change_min and float(grad_norm_i) < grad_norm_min:
+                    # 放大梯度并略增学习率
+                    grad_scale *= 2.0
+                    curr_lr = min(curr_lr * 2.0, max_lr)
+                    print(f"Auto-tune #{auto_tune_count}: lr -> {curr_lr:.2e}, grad_scale -> {grad_scale:.2f} (boost small grad)")
+                else:
+                    # 下降学习率避免震荡
+                    curr_lr = max(curr_lr * lr_scale_down, min_lr)
+                    print(f"Auto-tune #{auto_tune_count}: lr -> {curr_lr:.2e} (reduce due to no improvement)")
+                optimizer = optax.adam(learning_rate=curr_lr)
+                opt_state = optimizer.init(params_i)
+                no_improve_count = 0
+                if auto_tune_count > max_auto_tune and not flipped:
+                    print("Watchdog: max auto-tune attempts reached. Stopping optimization.")
+                    break
+
+    params_prev = params_i.copy()
+    prev_val = float(val_i)
+    if prev_val < best_val:
+        best_val = prev_val
+    # history_dict["data"].append(sim_data_i) # uncomment to store data, can create large files
+    save_history(history_dict)
+
+#画出最后的优化目标函数值、梯度、结构、电场 
+obj_vals = np.array(history_dict["values"])
+final_par = history_dict["params"][-1]
+grads = history_dict["gradients"]
+fig, ax = plt.subplots(2, 2, figsize=(10, 10))
+ax[0,0].plot(obj_vals, "ro")
+ax[0,0].set_xlabel("iterations")
+ax[0,0].set_ylabel("objective function")
+ax[0,0].set_title(f"Final Objective Function Value: {obj_vals[-1]:.2f}")
+
+ax[0, 1].plot(grads, "b.-", linewidth=1.2)
+ax[0, 1].set_xlabel("Iterations")
+ax[0, 1].set_ylabel("‖Gradient‖")
+ax[0, 1].set_title(f"Final Gradient Norm: {grads[-1]:.3e}")
+
+sim_final = foward_sim(final_par)
+sim_final.plot_eps(z=0, source_alpha=0, monitor_alpha=0, ax=ax[1,0])
+
+sim_data_final_i = run(sim_final, task_name="sim_final", verbose=False, path='data/sim_foward.hdf5')
+final_field_data=sim_data_final_i["test2"].Ey.sel(x=rect_center_x, method='nearest')
+t = 1e12 * final_field_data.t.values
+ax[1,1].plot(t, intensity(final_field_data.values))
+ax[1,1].set_title("Electric Field ")
+ax[1,1].set_xlabel('Time (fs)')
+ax[1,1].set_ylabel('Intensity')
+os.makedirs("misc", exist_ok=True)
+plt.savefig("misc/optimization_summary.png", dpi=200)
+plt.close()
+
+sim_final.to_gds_file(
+    fname="./misc/inverse_designed_result.gds",
+    z=0,
+    permittivity_threshold=(eps_max + eps_min) / 2,
+    frequency=freq,
+)
+
+
+
+import h5py
+try:
+    with h5py.File('data/sim_foward.hdf5', 'r') as f:
+        print(f'list(f.keys):{list(f.keys())}')  # 输出文件的主键（数据组）
+        print(f'f.keys:{f.keys()}')
+except FileNotFoundError:
+    print("HDF5 file 'data/sim_foward.hdf5' not found; skipping inspection.")
+
+
+
+
+
+
