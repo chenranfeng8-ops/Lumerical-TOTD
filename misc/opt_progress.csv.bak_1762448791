@@ -1,2 +1,0 @@
-iter,val,grad_norm,lr,grad_scale,grad_sign,updates_min,updates_max,delta_norm,mean_abs_delta,max_abs_delta,changed_frac,preclip_violations
-1,3.582603e+02,0.000000e+00,2.000e-02,1.000e+00,1,1.797444e-16,1.127831e-15,0.000000e+00,0.000000e+00,0.000000e+00,0.000000,17689
