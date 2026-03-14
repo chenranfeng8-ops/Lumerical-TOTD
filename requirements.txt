@@ -1,0 +1,8 @@
+# Core dependencies for Lumerical-TOTD
+numpy>=1.24.0
+scipy>=1.10.0
+matplotlib>=3.7.0
+
+# Optional: for extended functionality
+h5py>=3.8.0
+Pillow>=9.5.0
