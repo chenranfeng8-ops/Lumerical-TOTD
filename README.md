@@ -1,150 +1,171 @@
-# Lumerical-TOTD: Time-Domain Pulse Compression Optimization
+# TOTD Main Workflow
 
-Lumerical FDTD based pulse compression optimization using adjoint method.
+This repository contains a time-domain optimization workflow built around Tidy3D and JAX. The main entry script for the current workflow is `TOTD_1.py`.
 
-## Project Goal
+This README only documents the main route:
+- Tidy3D simulation
+- JAX-based optimization
+- Geometry and data-processing dependencies
 
-- **Input pulse**: 150 fs FWHM
-- **Target**: 75 fs FWHM (2x compression)
-- **Method**: Time-domain adjoint optimization
-- **Platform**: Lumerical FDTD
+It does not cover the old Lumerical or `lumapi` route.
 
-## Requirements
+## Main Entry
 
-### Software
+- Main script: `TOTD_1.py`
 
-- **Lumerical FDTD** (ANSYS Lumerical 2025 R1 or later)
-- **Python 3.10+** (tested with Python 3.12)
+## Environment Requirements
 
-### Python Dependencies
+Recommended environment:
+- Windows
+- Python 3.10+
+- Conda virtual environment
+- Internet access for Tidy3D cloud services
+- Valid Tidy3D API key
+
+Recommended Python version:
+- Python 3.10 to 3.12
+
+Important package version requirement:
+- `tidy3d >= 2.10.2`
+
+## Core Dependencies
+
+The main workflow requires these Python packages:
+
+- `tidy3d`
+- `numpy`
+- `scipy`
+- `matplotlib`
+- `jax`
+- `jaxlib`
+- `optax`
+- `autograd`
+- `shapely`
+- `trimesh`
+- `scikit-image`
+- `h5py`
+
+Recommended extra packages for analysis and helper scripts:
+
+- `pandas`
+- `requests`
+- `pillow`
+- `gdstk`
+
+## Create Environment
+
+Example using Conda:
 
 ```bash
-pip install numpy scipy matplotlib
+conda create -n tidy3d_env python=3.10 -y
+conda activate tidy3d_env
 ```
 
-Or use the provided requirements.txt:
+## Install Packages
+
+Install the main workflow dependencies:
+
 ```bash
-pip install -r requirements.txt
+pip install -U tidy3d numpy scipy matplotlib jax jaxlib optax autograd shapely trimesh scikit-image h5py
 ```
 
-### Lumerical API Setup
+If you also want common helper dependencies:
 
-The script requires Lumerical Python API. Make sure Lumerical is installed at:
-```
-D:\Program Files\ANSYS Inc\v251\Lumerical\api\python
-```
-
-If your installation path is different, modify the `sys.path.insert()` line in the script.
-
-## Quick Start
-
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/chenranfeng8-ops/Lumerical-TOTD.git
-   cd Lumerical-TOTD
-   ```
-
-2. **Create virtual environment**
-   ```bash
-   python -m venv .venv
-   .venv\Scripts\activate  # Windows
-   ```
-
-3. **Install dependencies**
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-4. **Run optimization**
-   ```bash
-   python lumerical_optimization_v5_fixed.py
-   ```
-
-## Project Structure
-
-```
-Lumerical-TOTD/
-├── lumerical_optimization_v5_fixed.py  # Main optimization script
-├── 20.fsp                               # Base structure file
-├── requirements.txt                     # Python dependencies
-├── README.md                            # This file
-└── results/                             # Output directory
-    ├── lumerical_params.npy             # Optimized parameters
-    └── lumerical_v5_results.png         # Optimization history
+```bash
+pip install -U pandas requests pillow gdstk
 ```
 
-## Design Parameters
+## Configure Tidy3D API Key
 
-| Parameter | Value | Description |
-|-----------|-------|-------------|
-| Design region | 8 × 5 μm | X × Y |
-| Block size | 200 nm | Minimum feature |
-| Grid size | 50 nm | FDTD mesh |
-| Silicon thickness | 220 nm | Standard SOI |
-| Waveguide width | 500 nm | Single-mode |
-| Wavelength | 1550 nm | Center wavelength |
+The workflow requires a valid Tidy3D API key.
 
-## FOM (Figure of Merit)
+You can configure it in one of these ways.
 
-The optimization uses a combined FOM:
-```
-FOM = 0.6 × FWHM_error + 0.4 × Shape_error
+### Option 1: Tidy3D CLI
+
+```bash
+tidy3d configure --apikey YOUR_API_KEY
 ```
 
-- **FWHM_error**: Deviation from target 75 fs
-- **Shape_error**: Deviation from ideal Gaussian shape
+### Option 2: Environment Variable
 
-## Important Notes
+PowerShell:
 
-### Structure Alignment
-
-The design region and waveguides must be properly aligned:
-- Waveguide y-position: 0 (center)
-- Design region center: (0, 0)
-- Substrate z-max must equal silicon z-min for proper contact
-
-### Z-Coordinates
-
-```
-Silicon structures: z ∈ [-110, +110] nm  (220nm thick)
-Substrate (SiO2):   z ∈ [-1110, -110] nm (1μm thick)
+```powershell
+$env:TIDY3D_API_KEY="YOUR_API_KEY"
 ```
 
-The substrate top (z = -110 nm) contacts the waveguide bottom (z = -110 nm).
+Command Prompt:
 
-### Parameter File
+```bat
+set TIDY3D_API_KEY=YOUR_API_KEY
+```
 
-If `results/lumerical_params.npy` exists, the script will resume from saved parameters.
-Delete this file to start fresh optimization.
+### Option 3: Use the helper script
 
-## Output
+The repository provides:
+- `configure_api.bat`
 
-- **FSP files**: Each iteration saves a `.fsp` file (21.fsp, 22.fsp, ...)
-- **Parameters**: Saved to `results/lumerical_params.npy`
-- **Plots**: Optimization history saved to `results/lumerical_v5_results.png`
+## Verify Environment
 
-## Troubleshooting
+You can use the existing helper script:
 
-### "No module named lumapi"
-- Verify Lumerical installation path
-- Check `sys.path.insert()` in the script
+- `test_environment.bat`
 
-### "Substrate floating / not aligned"
-- Use the provided `20.fsp` as base structure
-- Or ensure z-coordinates are correct (see Z-Coordinates section)
+Or run a quick manual check:
 
-### "Waveguide not connected to design region"
-- Verify design region size matches parameter shape (40×25)
-- Check block positions at design region edges
+```bash
+python -c "import tidy3d as td; import tidy3d.web as web; print(td.__version__); web.test()"
+```
 
-## License
+## Run the Main Workflow
 
-MIT License
+After the environment is ready, run:
 
-## Author
+```bash
+python TOTD_1.py
+```
 
-chenranfeng8-ops
+There is also a helper launcher:
 
-## Acknowledgments
+- `run_totd_local.bat`
 
-Based on time-domain adjoint optimization methods for photonic device design.
+## What This Workflow Uses
+
+The main route is based on:
+- Tidy3D for electromagnetic simulation
+- JAX and Optax for optimization
+- Shapely and Trimesh for geometry handling
+- NumPy and SciPy for numerical processing
+- Matplotlib for visualization
+- HDF5-based data handling through `h5py`
+
+## What Is Not Required For The Main Route
+
+The following are not required if you only use the main workflow:
+
+- Lumerical FDTD
+- `lumapi`
+- Ansys installation paths
+- `.fsp`-based processing scripts
+
+Those belong to older or alternate workflows in this repository.
+
+## Notes
+
+- If your installed `tidy3d` version is below `2.10.2`, upgrade it first.
+- Some scripts in the repository are experimental or historical. For the main route, use `TOTD_1.py` as the primary entry point.
+- On Windows, the code already includes UTF-8 and Rich-progress compatibility handling in the main script.
+
+## Minimal Setup Summary
+
+If you only want the main workflow, you need:
+
+- Python 3.10+
+- A Conda or virtual environment
+- `tidy3d >= 2.10.2`
+- JAX optimization packages
+- Geometry and data-processing packages
+- A valid Tidy3D API key
+
+That is sufficient to run the main Tidy3D-based route without installing Lumerical.

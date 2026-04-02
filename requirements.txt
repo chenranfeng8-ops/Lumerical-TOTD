@@ -1,8 +1,19 @@
-# Core dependencies for Lumerical-TOTD
+# Core dependencies for the main Tidy3D/JAX workflow
+tidy3d>=2.10.2
 numpy>=1.24.0
 scipy>=1.10.0
 matplotlib>=3.7.0
-
-# Optional: for extended functionality
+jax>=0.4.0
+jaxlib>=0.4.0
+optax>=0.2.0
+autograd>=1.6.0
+shapely>=2.0.0
+trimesh>=4.0.0
+scikit-image>=0.21.0
 h5py>=3.8.0
+
+# Recommended helper dependencies
+pandas>=2.0.0
+requests>=2.31.0
 Pillow>=9.5.0
+gdstk>=0.9.0
